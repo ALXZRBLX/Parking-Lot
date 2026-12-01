@@ -438,76 +438,289 @@
       <pre class="line-numbers">
  
   <code id="arduinoCode" class="language-cpp">
-// Collision Warning System with Distance Sensor (HC-SR04)
-// Author: Ana Rodrigues
-// Oct 2, 2025
-// Object is farther than 50cm: Green LED lights up
-// Object is closer than 50 cm, but more than 10cm away: Yellow LED lights, buzzer plays 300Hz tone
-// Object is closer than 10cm: Red LED lights up, buzzer plays 500Hz tone
+#include <LiquidCrystal.h>
+#include <Servo.h>
 
-//LED pins
-const int greenLED = 2;
-const int yellowLED = 3;
-const int redLED = 4;
+// ========== LCD PINS ==========
+const int LCD_RS = 8;
+const int LCD_EN = 7;
+const int LCD_D4 = 5;
+const int LCD_D5 = 4;
+const int LCD_D6 = 3;
+const int LCD_D7 = 2;
 
-// Ultrasonic sensor pins
-const int trigPin = 9;
-const int echoPin = 10;
+LiquidCrystal lcd(LCD_RS, LCD_EN, LCD_D4,
+                  LCD_D5, LCD_D6, LCD_D7);
 
-// Passive buzzer pin
-const int buzzer = 11;
+// ========== CUSTOM WARNING SYMBOL ==========
+byte warning[8] = {
+  B00100,
+  B01110,
+  B10101,
+  B10101,
+  B10101,
+  B11111,
+  B00100,
+  B00100
+};
 
-void setup() {
-  pinMode(greenLED, OUTPUT);
-  pinMode(yellowLED, OUTPUT);
-  pinMode(redLED, OUTPUT);
-  pinMode(trigPin, OUTPUT);
-  pinMode(echoPin, INPUT);
-  Serial.begin(9600);
-}
+// ========== ULTRASONIC SENSOR PINS ==========
+const int TRIG_ENTRY = 13;
+const int ECHO_ENTRY = 12;
 
-void loop() {
-  // Measure distance
+const int TRIG_INSIDE = 11;
+const int ECHO_INSIDE = 10;
+
+// ========== SERVO ==========
+const int SERVO_PIN = 6;
+
+const int GATE_CLOSED_ANGLE = 0;
+const int GATE_OPEN_ANGLE = 90;
+
+Servo gate;
+
+// ========== ENTRANCE LEDS ==========
+const int LED_CONTROL = A4;
+const bool GREEN_WHEN_HIGH = true;
+
+// ========== PARKING SENSORS ==========
+const int NUM_SPOTS = 4;
+
+const int LDR_PINS[NUM_SPOTS] = {
+  A0, A1, A2, A3
+};
+
+// Bright = free, dark = taken
+const int LIGHT_THRESHOLD = 400;
+
+// ========== SETTINGS ==========
+const int MIN_DISTANCE = 2;
+const int MAX_DISTANCE = 150;
+
+const unsigned long GATE_DELAY = 3000;
+
+// ========== VARIABLES ==========
+bool gateOpen = false;
+unsigned long lastCarDetected = 0;
+
+int lastFree = -1;
+
+// ========== READ ULTRASONIC SENSOR ==========
+long readDistanceCm(int trigPin, int echoPin) {
+
   digitalWrite(trigPin, LOW);
   delayMicroseconds(2);
+
   digitalWrite(trigPin, HIGH);
   delayMicroseconds(10);
+
   digitalWrite(trigPin, LOW);
 
-  long duration = pulseIn(echoPin, HIGH);
-  long distance = duration * 0.034 / 2;
+  unsigned long duration =
+    pulseIn(echoPin, HIGH, 30000UL);
 
-  Serial.print("Distance: ");
-  Serial.print(distance);
-  Serial.println(" cm");
-  
-  //Error in measurement:
-  if (distance <= 0)
-    return;
-
-  //Too close:
-  if (distance <= 10) {
-    digitalWrite(greenLED, LOW);
-    digitalWrite(yellowLED, LOW);
-    digitalWrite(redLED, HIGH);
-    tone(buzzer, 500); // Play 500Hz tone
-    return;
+  if (duration == 0) {
+    return 999;
   }
 
-  //Midrange:
-  if (distance <= 30) {
-    digitalWrite(greenLED, LOW);
-    digitalWrite(yellowLED, HIGH);
-    digitalWrite(redLED, LOW);
-    tone(buzzer, 300); // Play 300Hz tone
-    return;
+  return duration * 0.0343 / 2;
+}
+
+// ========== PARKING SPOT DETECTION ==========
+bool spotFree(int i) {
+
+  int brightness = analogRead(LDR_PINS[i]);
+
+  return brightness >= LIGHT_THRESHOLD;
+}
+
+// ========== ENTRANCE LIGHT ==========
+void setEntranceLight(bool green) {
+
+  digitalWrite(LED_CONTROL,
+    green == GREEN_WHEN_HIGH ? HIGH : LOW);
+}
+
+// ========== OPEN GATE ==========
+void openGate() {
+
+  gate.write(GATE_OPEN_ANGLE);
+  gateOpen = true;
+
+  setEntranceLight(true);
+}
+
+// ========== CLOSE GATE ==========
+void closeGate() {
+
+  gate.write(GATE_CLOSED_ANGLE);
+  gateOpen = false;
+
+  setEntranceLight(false);
+}
+
+// ========== SETUP ==========
+void setup() {
+
+  Serial.begin(9600);
+
+  // Entry sensor
+  pinMode(TRIG_ENTRY, OUTPUT);
+  pinMode(ECHO_ENTRY, INPUT);
+
+  // Inside sensor
+  pinMode(TRIG_INSIDE, OUTPUT);
+  pinMode(ECHO_INSIDE, INPUT);
+
+  // Entrance LEDs
+  pinMode(LED_CONTROL, OUTPUT);
+
+  // Photoresistors
+  for (int i = 0; i < NUM_SPOTS; i++) {
+    pinMode(LDR_PINS[i], INPUT);
   }
 
-  //Normal status:
-  digitalWrite(greenLED, HIGH);
-  digitalWrite(yellowLED, LOW);
-  digitalWrite(redLED, LOW);
-  noTone(buzzer); // stop buzzer
+  // Initialize servo
+  gate.attach(SERVO_PIN);
+
+  // Start with closed gate
+  closeGate();
+
+  // Initialize LCD
+  lcd.begin(16, 2);
+
+  // Create custom warning symbol
+  lcd.createChar(0, warning);
+
+  lcd.print("Parking System");
+
+  delay(1000);
+
+  lcd.clear();
+}
+
+// ========== MAIN PROGRAM ==========
+void loop() {
+
+  // 1. Count free parking spots
+  int freeSpots = 0;
+
+  for (int i = 0; i < NUM_SPOTS; i++) {
+
+    if (spotFree(i)) {
+      freeSpots++;
+    }
+  }
+
+  // 2. Read both distance sensors
+  long dEntry =
+    readDistanceCm(TRIG_ENTRY, ECHO_ENTRY);
+
+  delay(60);
+
+  long dInside =
+    readDistanceCm(TRIG_INSIDE, ECHO_INSIDE);
+
+  // 3. Check for cars
+  bool carAtEntry =
+    dEntry >= MIN_DISTANCE &&
+    dEntry <= MAX_DISTANCE;
+
+  bool carAtInside =
+    dInside >= MIN_DISTANCE &&
+    dInside <= MAX_DISTANCE;
+
+  unsigned long currentTime = millis();
+
+  // 4. Gate control
+  if (gateOpen) {
+
+    if (carAtEntry || carAtInside) {
+
+      lastCarDetected = currentTime;
+    }
+
+    else if (currentTime - lastCarDetected
+             >= GATE_DELAY) {
+
+      closeGate();
+    }
+  }
+
+  else {
+
+    // Allow cars to exit
+    if (carAtInside) {
+
+      openGate();
+      lastCarDetected = currentTime;
+    }
+
+    // Allow entry only if spaces are available
+    else if (carAtEntry && freeSpots > 0) {
+
+      openGate();
+      lastCarDetected = currentTime;
+    }
+  }
+
+  // 5. Entrance light
+  setEntranceLight(gateOpen);
+
+  // 6. UPDATE LCD DISPLAY
+  if (freeSpots != lastFree) {
+
+    lastFree = freeSpots;
+
+    lcd.clear();
+
+    if (freeSpots == 0) {
+
+      // NO PARKING DISPLAY
+      lcd.setCursor(0, 0);
+      lcd.write(byte(0));
+      lcd.print(" NO PARKING!");
+
+      lcd.setCursor(2, 1);
+      lcd.print("PARKING FULL");
+
+    }
+
+    else {
+
+      // NORMAL PARKING DISPLAY
+      lcd.setCursor(0, 0);
+      lcd.print("Free slots: ");
+      lcd.print(freeSpots);
+      lcd.print("/");
+      lcd.print(NUM_SPOTS);
+
+      lcd.setCursor(0, 1);
+      lcd.print("Welcome!");
+    }
+  }
+
+  // 7. SERIAL MONITOR DEBUGGING
+  Serial.print("Entry: ");
+  Serial.print(dEntry);
+
+  Serial.print(" cm | Inside: ");
+  Serial.print(dInside);
+
+  Serial.print(" cm | Free: ");
+  Serial.print(freeSpots);
+
+  Serial.print(" | Gate: ");
+  Serial.print(gateOpen ? "OPEN" : "CLOSED");
+
+  Serial.print(" | LDR: ");
+
+  for (int i = 0; i < NUM_SPOTS; i++) {
+    Serial.print(analogRead(LDR_PINS[i]));
+    Serial.print(" ");
+  }
+
+  Serial.println();
 
   delay(100);
 }
